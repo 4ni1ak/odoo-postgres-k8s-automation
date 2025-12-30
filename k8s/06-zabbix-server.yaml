@@ -1,0 +1,108 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zabbix-server
+  namespace: production
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: zabbix-server
+  template:
+    metadata:
+      labels:
+        app: zabbix-server
+    spec:
+      containers:
+      - name: zabbix-server
+        image: zabbix/zabbix-server-pgsql:alpine-6.4-latest
+        ports:
+        - containerPort: 10051
+          name: trapper
+        env:
+        - name: DB_SERVER_HOST
+          value: "zabbix-db-service"
+        - name: POSTGRES_USER
+          value: "zabbix"
+        - name: POSTGRES_PASSWORD
+          value: "zabbix_pass_123"
+        - name: POSTGRES_DB
+          value: "zabbix"
+        # Sunucunun agent'ı otomatik tanıması için gerekli ortam değişkenleri
+        - name: ZBX_AUTOREGISTER_HOST_METADATA
+          value: "postgres"
+      - name: zabbix-agent
+        image: zabbix/zabbix-agent2:alpine-6.4-latest
+        ports:
+        - containerPort: 10050
+          name: zabbix-agent
+        env:
+        - name: ZBX_HOSTNAME
+          value: "Zabbix server"
+        - name: ZBX_SERVER_HOST
+          value: "127.0.0.1"
+        - name: ZBX_ACTIVE_ALLOW
+          value: "true"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zabbix-web
+  namespace: production
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: zabbix-web
+  template:
+    metadata:
+      labels:
+        app: zabbix-web
+    spec:
+      containers:
+      - name: zabbix-web
+        image: zabbix/zabbix-web-nginx-pgsql:alpine-6.4-latest
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: ZBX_SERVER_HOST
+          value: "zabbix-server-service"
+        - name: DB_SERVER_HOST
+          value: "zabbix-db-service"
+        - name: POSTGRES_USER
+          value: "zabbix"
+        - name: POSTGRES_PASSWORD
+          value: "zabbix_pass_123"
+        - name: POSTGRES_DB
+          value: "zabbix"
+        - name: ZBX_SERVER_NAME
+          value: "Pervane-Monitoring"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zabbix-server-service
+  namespace: production
+spec:
+  selector:
+    app: zabbix-server
+  ports:
+  - port: 10051
+    targetPort: 10051
+    name: trapper
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zabbix-web-service
+  namespace: production
+spec:
+  selector:
+    app: zabbix-web
+  ports:
+  - port: 80
+    targetPort: 8080
+    name: http
+  type: ClusterIP

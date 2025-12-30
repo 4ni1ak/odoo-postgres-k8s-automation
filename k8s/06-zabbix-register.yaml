@@ -1,0 +1,144 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zabbix-register-script
+  namespace: production
+data:
+  register-hosts.py: |
+    import urllib.request
+    import json
+    import sys
+    import time
+
+    # Ayarlar
+    ZABBIX_URL = "http://zabbix-web-service/api_jsonrpc.php"
+    USER = "Admin"
+    PASSWORD = "zabbix"
+
+    # Eklenecek Hostlar
+    HOSTS = [
+        {"name": "Postgres-DB", "host": "postgres-0"},
+        {"name": "Odoo-Server", "host": "odoo-server"},
+        {"name": "Secret-Store", "host": "secret-store-server"}
+    ]
+
+    def call_api(method, params, auth=None):
+        data = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+            "id": 1,
+            "auth": auth
+        }
+        req = urllib.request.Request(ZABBIX_URL, data=json.dumps(data).encode(), headers={'Content-Type': 'application/json'})
+        try:
+            resp = urllib.request.urlopen(req)
+            return json.loads(resp.read().decode())
+        except Exception as e:
+            print(f"API Hatası ({method}): {e}")
+            return None
+
+    print("Zabbix API'nin hazır olması bekleniyor (30sn)...")
+    time.sleep(30)
+
+    print("1. Zabbix'e giriş yapılıyor...")
+    login = call_api("user.login", {"username": USER, "password": PASSWORD})
+    
+    # Retry mekanizması
+    retry_count = 0
+    while (not login or 'result' not in login) and retry_count < 5:
+        print(f"Giriş başarısız, tekrar deneniyor ({retry_count+1}/5)...")
+        time.sleep(10)
+        login = call_api("user.login", {"username": USER, "password": PASSWORD})
+        retry_count += 1
+
+    if not login or 'result' not in login:
+        print("Giriş başarısız! Zabbix Web ayakta olmayabilir.", login)
+        sys.exit(1)
+
+    auth_token = login['result']
+    print(f"Giriş başarılı. Token: {auth_token[:10]}...")
+
+    print("\n2. 'Linux by Zabbix agent active' şablonu aranıyor...")
+    templates = call_api("template.get", {
+        "output": ["templateid", "name"],
+        "filter": {"name": ["Linux by Zabbix agent active"]}
+    }, auth_token)
+
+    if not templates or not templates['result']:
+        print("HATA: Active Agent şablonu bulunamadı! Standart şablonu deniyorum...")
+        templates = call_api("template.get", {
+            "output": ["templateid", "name"],
+            "filter": {"name": ["Linux by Zabbix agent"]}
+        }, auth_token)
+
+    if not templates or not templates['result']:
+        print("HATA: Hiçbir Linux şablonu bulunamadı.")
+        sys.exit(1)
+
+    template_id = templates['result'][0]['templateid']
+    template_name = templates['result'][0]['name']
+    print(f"Şablon Bulundu: {template_name} (ID: {template_id})")
+
+    print("\n3. 'Host Grubu ID'si alınıyor...")
+    groups = call_api("hostgroup.get", {
+        "output": ["groupid"],
+        "filter": {"name": ["Linux servers"]}
+    }, auth_token)
+    group_id = groups['result'][0]['groupid']
+
+    print("\n4. Sunucular ekleniyor...")
+    for host in HOSTS:
+        print(f"--- {host['name']} ({host['host']}) ekleniyor... ---")
+        
+        exist = call_api("host.get", {"filter": {"host": [host['host']]}}, auth_token)
+        if exist and exist['result']:
+            print(f"{host['name']} zaten mevcut. Atlanıyor.")
+            continue
+
+        create = call_api("host.create", {
+            "host": host['host'],
+            "name": host['name'],
+            "interfaces": [
+                {
+                    "type": 1,
+                    "main": 1,
+                    "useip": 0,
+                    "ip": "",
+                    "dns": "127.0.0.1",
+                    "port": "10050"
+                }
+            ],
+            "groups": [{"groupid": group_id}],
+            "templates": [{"templateid": template_id}]
+        }, auth_token)
+
+        if create and 'result' in create:
+            print(f"✅ {host['name']} Başarıyla Eklendi! (ID: {create['result']['hostids'][0]})")
+        else:
+            print(f"❌ {host['name']} Eklenemedi!", create)
+
+    print("\nİşlem Tamamlandı.")
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: zabbix-registrar-job
+  namespace: production
+spec:
+  ttlSecondsAfterFinished: 300 # İş bittikten 5dk sonra podu siler
+  backoffLimit: 4
+  template:
+    spec:
+      containers:
+      - name: registrar
+        image: python:3.9-alpine
+        command: ["sh", "-c", "python3 -u /scripts/register-hosts.py"]
+        volumeMounts:
+        - name: script-volume
+          mountPath: /scripts
+      restartPolicy: OnFailure
+      volumes:
+      - name: script-volume
+        configMap:
+          name: zabbix-register-script
