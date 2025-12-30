@@ -1,0 +1,103 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: password-rotator-sa
+  namespace: production
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: password-rotator-role
+  namespace: production
+rules:
+  # Secret'ları okuma ve güncelleme yetkisi
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "patch", "update"]
+  # Pod'lar içinde komut çalıştırma (kubectl exec) yetkisi
+  - apiGroups: [""]
+    resources: ["pods", "pods/exec"]
+    verbs: ["get", "list", "create"]
+  # Deployment'ları restart etme yetkisi
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: password-rotator-rb
+  namespace: production
+subjects:
+  - kind: ServiceAccount
+    name: password-rotator-sa
+    namespace: production
+roleRef:
+  kind: Role
+  name: password-rotator-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rotator-script
+  namespace: production
+data:
+  rotate.sh: |
+    #!/bin/sh
+    set -e
+    
+    echo "[START] Starting password rotation process..."
+    
+    # 1. Generate random secure password (32 chars, alphanumeric)
+    NEW_PASSWORD=$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 32 | head -n 1)
+    echo "[KEY] New password generated."
+
+    NS="production"
+    PG_POD=$(kubectl get pod -n $NS -l app=postgres -o jsonpath='{.items[0].metadata.name}')
+
+    if [ -z "$PG_POD" ]; then
+      echo "[ERROR] Error: Postgres pod not found!"
+      exit 1
+    fi
+
+    # 2. Update password in live database (via psql)
+    echo "[DB] Updating 'odoo' user password in Postgres..."
+    # Get current password from env and pass to psql
+    kubectl exec -n $NS $PG_POD -- sh -c "export PGPASSWORD=\$POSTGRES_PASSWORD && psql -U admin -d postgres -c \"ALTER USER odoo WITH PASSWORD '$NEW_PASSWORD';\""
+
+    # 3. Update Kubernetes Secret
+    echo "[K8S] Updating Kubernetes 'master-secrets'..."
+    ENCODED_PASS=$(echo -n "$NEW_PASSWORD" | base64 | tr -d '\n')
+    kubectl patch secret master-secrets -n $NS -p "{\"data\":{\"ODOO_DB_PASSWORD\":\"$ENCODED_PASS\"}}"
+
+    echo "[OK] Secret successfully updated."
+    echo "[INFO] Note: 'secret-refresher-operator' will detect the change and restart pods automatically."
+    echo "[DONE] Process completed."
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: password-rotator
+  namespace: production
+spec:
+  # Program: Her Pazar gece 03:00'te çalışır
+  schedule: "0 3 * * 0"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: password-rotator-sa
+          containers:
+          - name: rotator
+            image: bitnami/kubectl:latest
+            command: ["/bin/sh", "/scripts/rotate.sh"]
+            volumeMounts:
+            - name: script-vol
+              mountPath: /scripts
+          volumes:
+          - name: script-vol
+            configMap:
+              name: rotator-script
+              defaultMode: 0755
+          restartPolicy: OnFailure
