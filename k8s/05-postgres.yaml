@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: production
+  labels:
+    app: postgres
+    secret-refresher.io/trigger: "true"
+spec:
+  serviceName: "postgres-service" # StatefulSet için gereklidir
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  volumeClaimTemplates:
+  - metadata:
+      name: postgres-storage
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 10Gi
+      # storageClassName: standard  # (Opsiyonel: Cluster'in default class'ini kullan)
+
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      terminationGracePeriodSeconds: 30
+      initContainers:
+      - name: fetch-secrets
+        image: curlimages/curl:latest
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            echo "Secret Store'dan PostgreSQL bilgileri alınıyor..."
+            until curl -s http://secret-store:8080/health > /dev/null; do
+              echo "Secret Store hazır değil, bekleniyor..."
+              sleep 2
+            done
+            echo "Secret Store hazır!"
+            
+            # Secrets'ı al ve dosyaya yaz
+            curl -s http://secret-store:8080/secrets/postgres > /tmp/postgres-secrets.json
+            echo "PostgreSQL secrets alındı"
+        volumeMounts:
+        - name: secrets-volume
+          mountPath: /secrets
+      containers:
+      - name: postgres
+        image: postgres:15-alpine
+        ports:
+        - containerPort: 5432
+          name: postgres
+        env:
+        - name: POSTGRES_USER
+          valueFrom:
+            secretKeyRef:
+              name: master-secrets
+              key: POSTGRES_USER
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: master-secrets
+              key: POSTGRES_PASSWORD
+        - name: POSTGRES_DB
+          valueFrom:
+            secretKeyRef:
+              name: master-secrets
+              key: POSTGRES_DB
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        volumeMounts:
+        - name: postgres-storage
+          mountPath: /var/lib/postgresql/data
+        - name: secrets-volume
+          mountPath: /secrets
+          readOnly: true
+        livenessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - admin
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - admin
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+      
+      # --- ZABBIX AGENT (SIDECAR) ---
+      - name: zabbix-agent
+        image: zabbix/zabbix-agent2:alpine-6.4-latest
+        ports:
+        - containerPort: 10050
+          name: zabbix-agent
+        env:
+        - name: ZBX_HOSTNAME
+          value: "postgres-0"
+        - name: ZBX_SERVER_HOST
+          value: "zabbix-server-service"
+        - name: ZBX_ACTIVE_ALLOW
+          value: "true"
+        - name: ZBX_DEBUGLEVEL
+          value: "3"
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+
+      volumes:
+      - name: secrets-volume
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-service
+  namespace: production
+  labels:
+    app: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+  - port: 5432
+    targetPort: 5432
+    name: postgres
+  clusterIP: None # Headless service (StatefulSet için önerilir)
+

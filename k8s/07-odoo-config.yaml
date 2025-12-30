@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: odoo-config
+  namespace: production
+data:
+  odoo.conf: |
+    [options]
+    addons_path = /usr/lib/python3/dist-packages/odoo/addons,/mnt/extra-addons
+    data_dir = /var/lib/odoo
+    db_port = 5432
+    db_maxconn = 64
+    db_name = False
+    db_template = template0
+    dbfilter = .*
+    list_db = True
+    http_port = 8069
+    longpolling_port = 8072
+    workers = 2
+    max_cron_threads = 1
+    log_level = info
+    proxy_mode = True

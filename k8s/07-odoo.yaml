@@ -1,0 +1,237 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: odoo-web-pvc
+  namespace: production
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: odoo-addons-pvc
+  namespace: production
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: odoo
+  namespace: production
+  labels:
+    app: odoo
+    secret-refresher.io/trigger: "true"
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0  # Yeni pod hazır olana kadar eskisine dokunma
+      maxSurge: 1        # Ekstra 1 pod oluşturmaya izin ver
+  selector:
+    matchLabels:
+      app: odoo
+  template:
+    metadata:
+      labels:
+        app: odoo
+    spec:
+      initContainers:
+      - name: wait-for-postgres
+        image: postgres:15-alpine
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            echo "Waiting for PostgreSQL..."
+            until pg_isready -h postgres-0.postgres-service -p 5432 -U admin; do
+              echo "PostgreSQL not ready, waiting..."
+              sleep 2
+            done
+            echo "PostgreSQL is ready!"
+      - name: fetch-secrets
+        image: curlimages/curl:latest
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            echo "Fetching Odoo secrets from Secret Store..."
+            until curl -s http://secret-store:8080/health > /dev/null; do
+              echo "Secret Store not ready, waiting..."
+              sleep 2
+            done
+            echo "Secret Store is ready!"
+            curl -s http://secret-store:8080/secrets/odoo > /secrets/odoo-secrets.json
+            echo "Odoo secrets fetched"
+        volumeMounts:
+        - name: secrets-volume
+          mountPath: /secrets
+      - name: create-odoo-db
+        image: postgres:15-alpine
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            echo "Creating Odoo database..."
+            export PGPASSWORD="${POSTGRES_PASSWORD}"
+            psql -h postgres-0.postgres-service -U admin -d postgres -c "CREATE USER odoo WITH PASSWORD '${ODOO_DB_PASSWORD}';" || \
+            psql -h postgres-0.postgres-service -U admin -d postgres -c "ALTER USER odoo WITH PASSWORD '${ODOO_DB_PASSWORD}';"
+            psql -h postgres-0.postgres-service -U admin -d postgres -c "CREATE DATABASE odoo OWNER odoo;" || true
+            echo "Odoo database operations completed!"
+        env:
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: master-secrets
+              key: POSTGRES_PASSWORD
+        - name: ODOO_DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: master-secrets
+              key: ODOO_DB_PASSWORD
+      containers:
+      - name: odoo
+        image: odoo:16.0
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            echo "Preparing Odoo configuration..."
+            
+            # Copy ConfigMap to writable area
+            cp /etc/odoo/odoo.conf /var/lib/odoo/odoo.conf
+            
+            # Inject secrets from Env Variables into new config file
+            echo "" >> /var/lib/odoo/odoo.conf
+            echo "admin_passwd = ${ADMIN_PASSWORD}" >> /var/lib/odoo/odoo.conf
+            echo "db_password = ${PASSWORD}" >> /var/lib/odoo/odoo.conf
+            echo "db_user = ${USER}" >> /var/lib/odoo/odoo.conf
+            echo "db_host = ${HOST}" >> /var/lib/odoo/odoo.conf
+            
+            echo "Prepared Config (Last 5 lines):"
+            tail -n 5 /var/lib/odoo/odoo.conf
+            
+            echo "Starting Odoo..."
+            TABLE_EXISTS=$(PGPASSWORD="${PASSWORD}" psql -h "${HOST}" -U "${USER}" -d odoo -tAc "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'ir_module_module');")
+            if [ "$TABLE_EXISTS" != "t" ]; then
+              echo "Database seems empty, installing base module..."
+              /usr/bin/odoo -c /var/lib/odoo/odoo.conf --database=odoo -i base --stop-after-init --without-demo=all
+            fi
+            
+            echo "Starting Odoo in normal mode..."
+            # Start with new config file
+            /usr/bin/odoo -c /var/lib/odoo/odoo.conf
+        ports:
+        - containerPort: 8069
+          name: http
+        - containerPort: 8072
+          name: longpolling
+        env:
+        - name: HOST
+          value: "postgres-0.postgres-service"
+        - name: PORT
+          value: "5432"
+        - name: USER
+          valueFrom:
+            secretKeyRef:
+              name: master-secrets
+              key: ODOO_DB_USER
+        - name: PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: master-secrets
+              key: ODOO_DB_PASSWORD
+        - name: ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: master-secrets
+              key: ODOO_MASTER_PASSWORD
+        volumeMounts:
+        - name: odoo-web-data
+          mountPath: /var/lib/odoo
+        - name: odoo-addons
+          mountPath: /mnt/extra-addons
+        - name: secrets-volume
+          mountPath: /secrets
+          readOnly: true
+        - name: odoo-config
+          mountPath: /etc/odoo
+        livenessProbe:
+          httpGet:
+            path: /web/health
+            port: 8069
+          initialDelaySeconds: 120
+          periodSeconds: 30
+          timeoutSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /web/health
+            port: 8069
+          initialDelaySeconds: 60
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+      
+      # --- ZABBIX AGENT (SIDECAR) ---
+      - name: zabbix-agent
+        image: zabbix/zabbix-agent2:alpine-6.4-latest
+        ports:
+        - containerPort: 10050
+          name: zabbix-agent
+        env:
+        - name: ZBX_HOSTNAME
+          value: "odoo-server"
+        - name: ZBX_SERVER_HOST
+          value: "zabbix-server-service"
+        - name: ZBX_ACTIVE_ALLOW
+          value: "true"
+        resources:
+          requests:
+            memory: "32Mi"
+            cpu: "20m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+      
+      volumes:
+      - name: odoo-web-data
+        persistentVolumeClaim:
+          claimName: odoo-web-pvc
+      - name: odoo-addons
+        persistentVolumeClaim:
+          claimName: odoo-addons-pvc
+      - name: secrets-volume
+        emptyDir: {}
+      - name: odoo-config
+        configMap:
+          name: odoo-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: odoo-service
+  namespace: production
+  labels:
+    app: odoo
+spec:
+  selector:
+    app: odoo
+  ports:
+  - port: 8069
+    targetPort: 8069
+    name: http
+  - port: 8072
+    targetPort: 8072
+    name: longpolling
+  type: LoadBalancer
